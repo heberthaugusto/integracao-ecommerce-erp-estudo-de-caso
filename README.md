@@ -14,11 +14,24 @@
 
 ---
 
+## ⚡ Em resumo
+
+O que a integração faz sozinha, sem digitação manual:
+
+- **Pedido do site entra no ERP** em segundos, com cliente, endereço, frete e pagamento já no formato que o ERP exige.
+- **Estoque, preço e promoção do ERP vão para o site**, e produto novo é criado na loja virtual.
+- **Nota fiscal e rastreio voltam para o site**, e o status do pedido acompanha cada etapa até a entrega.
+- **Nada se perde quando algo falha.** A ação é repetida depois e, se não resolver, a equipe recebe um alerta com o número do pedido.
+
+Ao longo do texto, o número ao lado de alguns itens leva a uma nota, no fim da página, com mais detalhe.
+
+---
+
 ## 🎯 O contexto
 
 A loja já tinha uma integração entre o ERP e a plataforma de e-commerce anterior, baseada em API REST e consultas periódicas (polling), sem HTTPS e sem webhooks. Ela cobria pedidos, estoque, nota fiscal, rastreio, cancelamento e cadastro de produto novo, mas tudo dependia de varreduras em intervalos fixos, e alguns casos ficavam com a equipe: a mudança de status de pedidos refeitos no ERP e os pedidos mistos (produto e curso juntos) não tinham tratamento automático. Também não havia alertas por e-mail, então uma pendência só era descoberta quando alguém olhava.
 
-Quando a loja migrou o e-commerce para a Nuvemshop, a integração precisou ser refeita pois a Nuvemshop não tinha integração nativa com o ERP Nérus. A decisão foi aproveitar a troca para subir o nível da infraestrutura (HTTPS, webhooks nos dois sentidos, serviços gerenciados pelo sistema operacional), deixar os cadastros mais corretos e automatizar o que ainda era manual. A integração foi desenvolvida internamente, do zero, seguindo os requisitos de homologação da Nuvemshop, cujo processo está em andamento.
+Quando a loja migrou o e-commerce para a Nuvemshop, a integração precisou ser refeita, porque a Nuvemshop não tinha integração nativa com o ERP Nérus. A decisão foi aproveitar a troca para subir o nível da infraestrutura (HTTPS, webhooks nos dois sentidos, serviços gerenciados pelo sistema operacional), deixar os cadastros mais corretos e automatizar o que ainda era manual. A integração foi desenvolvida internamente, do zero, seguindo os requisitos de homologação da Nuvemshop, cujo processo está em andamento.
 
 ---
 
@@ -55,31 +68,31 @@ O serviço roda em um servidor Linux na AWS, ao lado do ERP, como serviços do s
 ## 🔄 Os fluxos
 
 ### 1. Pedido (Nuvemshop → ERP)
-1. Webhook de pedido chega. Uma trava por pedido garante que dois webhooks quase simultâneos (criado e pago, comum no Pix) não importem o pedido duas vezes.
-2. O cliente é localizado no ERP pelo documento. Se existe, o cadastro é reaproveitado e o nome nunca é sobrescrito, para ninguém alterar o cadastro de outra pessoa fazendo um pedido com o mesmo CPF. Cliente pessoa jurídica entra com a razão social, exigência da nota fiscal. Compra sem login usa os dados de contato do pedido.
-3. Endereço é saneado: campos vazios ou "Não informado" são completados pelo endereço de cobrança, e apóstrofos são removidos porque o ERP rejeita a nota com eles.
-4. Frete é mapeado para transportadora e serviço dos Correios pelo código do frete, com leitura pelo nome como reserva. Retirada na loja, nativa ou por frete personalizado, entra sem transportadora.
-5. Forma de pagamento e parcelas são mapeadas para o ERP, com regra própria para o meio de pagamento da plataforma.
-6. Pedido de produto e pedido de curso entram em PDVs diferentes, porque curso gera NFS-e e produto gera NF-e. **Pedido misto** (produto e curso juntos) é dividido automaticamente em dois pedidos no ERP, com o frete no de produto e o desconto rateado. Se a soma não bater, não divide e avisa.
-7. Pagamento aprovado e cancelamento atualizam o pedido no ERP. A data real do pagamento é gravada para o fechamento de cartões.
+1. **Recebe cada pedido uma única vez.** Uma trava por pedido garante que dois webhooks quase simultâneos (criado e pago, comum no Pix) não importem o pedido duas vezes.
+2. **Localiza ou cadastra o cliente** pelo documento, sem nunca sobrescrever o nome de um cadastro que já existe.[^cliente]
+3. **Corrige o endereço** antes de gravar: campos vazios ou "Não informado" são completados pelo endereço de cobrança, e apóstrofos são removidos porque o ERP rejeita a nota com eles.
+4. **Traduz frete e pagamento** para os códigos do ERP: transportadora, serviço dos Correios, forma de pagamento e parcelas.[^frete]
+5. **Separa produto de curso**, porque produto gera NF-e e curso gera NFS-e. Pedido misto (produto e curso juntos) é dividido automaticamente em dois pedidos no ERP.[^misto]
+6. **Atualiza pagamento e cancelamento** no ERP. A data real do pagamento é gravada para o fechamento de cartões.
+7. **Segura o pedido suspeito de fraude** até o financeiro analisar e liberar.[^fraude]
 
 ### 2. Produto (ERP → Nuvemshop)
-- **Estoque:** o saldo enviado já desconta reservas. Redução sincroniza na hora. Aumento (recebimento de mercadoria) espera 1h30 em uma fila, para a precificação e a conferência acontecerem antes de o produto voltar ao site. Se o ERP estiver fora, o SKU fica na fila e é tentado a cada 5 minutos.
+- **Estoque:** redução vai para o site na hora. Aumento (recebimento de mercadoria) espera 1h30, para a precificação e a conferência acontecerem antes de o produto voltar ao site.[^estoque]
 - **Preço:** sempre o preço normal. Preço zero nunca é enviado.
-- **Promoção agendada (de/por):** a promoção cadastrada no ERP, com data e hora de início e fim, é lida a cada 5 minutos e aplicada e retirada no minuto certo pela integração, que também coloca e tira o produto da categoria Ofertas do site. A retirada só é dada como feita depois que a plataforma confirma.
+- **Promoção agendada (de/por):** entra e sai do site no minuto certo, conforme a data e a hora de início e fim cadastradas no ERP.[^promocao]
 - **Produto novo:** produtos cadastrados no ERP são criados na Nuvemshop duas vezes por dia, como físico ou digital conforme o tipo, com a tag do SKU, e a equipe recebe um e-mail com os links para revisar.
 - **Produto fora do site:** uma flag no ERP tira o produto da integração. A checagem é feita a cada evento, consultando o banco, em vez de uma lista em memória que poderia ficar desatualizada.
 
 ### 3. Nota fiscal, status e rastreio (ERP → Nuvemshop)
-- Quando a NF-e é emitida, o XML é enviado à Nuvemshop e o pedido passa a Embalado.
-- Quando a etiqueta dos Correios é gerada, o código de rastreio vai para a plataforma e o pedido passa a Enviado. A plataforma marca Entregue sozinha.
-- Pedido de curso, sem envio, vai direto a Entregue quando a NFS-e é emitida.
-- **Pedido refeito:** quando a equipe refaz um pedido no ERP, a nota sai no pedido novo. A integração localiza o pedido refeito pela observação, religa o vínculo e marca o status certo, sem mandar nota errada ao cliente. Se achar mais de um candidato, não escolhe e alerta.
+- **NF-e emitida:** o XML é enviado à Nuvemshop e o pedido passa a Embalado.
+- **Etiqueta dos Correios gerada:** o código de rastreio vai para a plataforma e o pedido passa a Enviado. A plataforma marca Entregue sozinha.
+- **Pedido de curso:** não tem envio, então vai direto a Entregue quando a NFS-e é emitida.
+- **Pedido refeito:** quando a equipe refaz um pedido no ERP, a integração encontra o pedido novo e marca o status certo no site.[^refeito]
 
 ### 4. Reconciliação e alertas
-- Ao iniciar e a cada 6 horas, a reconciliação relê os pedidos dos últimos 4 dias e corrige o que o webhook perdeu, inclusive cancelamentos feitos com o servidor desligado.
-- Todo dia útil de manhã, um e-mail de pendências vai para a operação (pedidos refeitos com original em aberto) e outro para TI e financeiro (pedidos sem nota há 4 dias ou mais, fila de retentativas, pedidos sem vínculo). Só sai e-mail quando há o que relatar.
-- Pedido misto dividido gera e-mail para administrativo e financeiro com os dois pedidos e os valores.
+- **Reconciliação:** ao iniciar e a cada 6 horas, relê os pedidos dos últimos 4 dias e corrige o que o webhook perdeu, inclusive cancelamentos feitos com o servidor desligado.
+- **E-mail de pendências:** sai todo dia útil de manhã, e só quando há o que relatar.[^pendencias]
+- **Pedido misto dividido:** gera e-mail para administrativo e financeiro com os dois pedidos e os valores.
 
 ---
 
@@ -125,7 +138,8 @@ Com o pedido do site dentro do ERP com a data real de pagamento, foi possível a
 - **Idempotência primeiro:** o primeiro incidente foi pedido duplicado por dois webhooks quase juntos. Trava e mapa de pedidos resolveram e nunca mais aconteceu.
 - **Loop infinito é o erro mais caro:** pedido recusado pelo antifraude e resposta "já está nesse status" chegaram a milhares de tentativas. Toda retentativa precisa de uma condição de desistência.
 - **Nem tudo deve ser em tempo real:** a espera no aumento de estoque parece estranha no papel, mas foi a regra que mais evitou venda de produto não conferido.
-- **A API do outro lado define o desenho:** promoção veio do banco porque a API do ERP não a refletia, e nota de serviço não entra na plataforma porque a tela mostrava número errado. Também aprendi a não confiar só na resposta da gravação: a plataforma já respondeu sucesso sem aplicar a mudança e já devolveu dado antigo logo após gravar, por isso a integração confere com uma nova leitura depois de cada escrita importante. Documentar o porquê de cada escolha evita que alguém "corrija" depois.
+- **A API do outro lado define o desenho:** a promoção veio do banco porque a API do ERP não a refletia, e a nota de serviço não entra na plataforma porque a tela mostrava o número errado. Documentar o porquê de cada escolha evita que alguém "corrija" depois.
+- **Conferir depois de gravar:** a plataforma já respondeu sucesso sem aplicar a mudança e já devolveu dado antigo logo após gravar. Por isso a integração faz uma nova leitura depois de cada escrita importante.
 - **Dado de cliente é hostil por natureza:** apóstrofo em endereço, "Não informado" como texto, compra sem login, ponto e vírgula em nome de curso. Cada um derrubou uma nota fiscal antes de virar regra.
 - **Documentar para quem opera:** a equipe tem convenções simples (como escrever "Pedido refeito NNNNNN" na observação) e manuais do que fazer quando um alerta chega.
 
@@ -151,3 +165,23 @@ Os padrões usados nesta integração (receptor de webhooks com assinatura, lock
 [![GitHub](https://img.shields.io/badge/GitHub-100000?style=flat&logo=github&logoColor=white)](https://github.com/heberthaugusto)
 
 *Desenvolvida com IA generativa (Claude) como ferramenta de trabalho, com especificação, revisão do código gerado, testes em ambiente de homologação e documentação antes de cada versão em produção.*
+
+---
+
+## 📝 Notas
+
+[^cliente]: **Cadastro do cliente.** Se o documento já existe no ERP, o cadastro é reaproveitado e o nome não é alterado, para ninguém mudar o cadastro de outra pessoa fazendo um pedido com o mesmo CPF. Cliente pessoa jurídica entra com a razão social, exigência da nota fiscal. Compra sem login usa os dados de contato do pedido.
+
+[^frete]: **Frete e pagamento.** O frete é mapeado para transportadora e serviço dos Correios pelo código do frete, com leitura pelo nome como reserva. Retirada na loja, nativa ou por frete personalizado, entra sem transportadora. O meio de pagamento da própria plataforma tem regra própria.
+
+[^misto]: **Pedido misto.** Pedido de produto e pedido de curso entram em PDVs diferentes no ERP. Na divisão, o frete fica no pedido de produto e o desconto é rateado entre os dois. Se a soma não bater com o total pago, a integração não divide e avisa a equipe.
+
+[^fraude]: **Pedido suspeito de fraude.** Logo depois de importado, o pedido que se encaixa nas regras de risco definidas com o financeiro é colocado em análise no ERP. A expedição não consegue despachá-lo até a liberação por um relatório próprio, e um alerta por e-mail lista de hora em hora os pedidos que aguardam análise. O bloqueio é preservado quando a confirmação de pagamento chega depois.
+
+[^estoque]: **Estoque.** O saldo enviado já desconta as reservas. Durante a espera o aumento fica em uma fila e, se o ERP estiver fora do ar, o SKU é tentado de novo a cada 5 minutos.
+
+[^promocao]: **Promoção agendada.** A agenda de promoções é lida do ERP a cada 5 minutos, e um relógio confere a cada minuto o que deve entrar ou sair. A integração também coloca e tira o produto da categoria Ofertas do site, e a retirada só é dada como feita depois que a plataforma confirma.
+
+[^refeito]: **Pedido refeito.** A nota fiscal sai no pedido novo, não no original. A integração localiza o pedido refeito pela observação que a equipe escreve no ERP, religa o vínculo com o pedido do site e marca o status, sem mandar nota errada ao cliente. Se encontrar mais de um candidato, não escolhe e alerta a equipe.
+
+[^pendencias]: **E-mail de pendências.** Um e-mail vai para a operação (pedidos refeitos com o original em aberto) e outro para TI e financeiro (pedidos sem nota há 4 dias ou mais, fila de retentativas e pedidos sem vínculo).
